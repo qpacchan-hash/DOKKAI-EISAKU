@@ -2252,7 +2252,10 @@ function buildVocabScorePrompt(words, answers){
     "",
     items,
     "",
-    'JSONのみ出力: {"results":[{"q":1,"correct":true,"note":"採点理由（日本語1文）","advice":"覚え方のコツ（日本語1文）"},...]}',
+    `全${words.length}問を1問も省略せず、Q1から順番に採点すること。`,
+    "qには問題番号、wordにはその問題の英単語（和訳→英語の場合は模範解答の英単語。生徒の回答ではない）をそのまま書き写すこと。",
+    "noteとadviceは、必ずそのwordについてだけ書くこと。他の問題の単語や意味を混ぜないこと。",
+    'JSONのみ出力: {"results":[{"q":1,"word":"問題の英単語","correct":true,"note":"採点理由（日本語1文）","advice":"覚え方のコツ（日本語1文）"},...]}',
   ].join("\n");
 }
 
@@ -2821,7 +2824,11 @@ function renderVTestQ(idx){
   const inp=mk("input","vq-inp");inp.placeholder=q._dir==="e2j"?"日本語の意味を入力…":"英語のスペルを入力…";inp.id="vtest-inp-"+idx;
   if(A.vtestAnswers[idx]!==undefined)inp.value=A.vtestAnswers[idx];
   inp.oninput=()=>{A.vtestAnswers[idx]=inp.value.trim()};
-  inp.onkeydown=e=>{if(e.key==="Enter")idx<A.vtestWords.length-1?advanceVTest(idx):finishVTest()};
+  inp.onkeydown=e=>{
+    // 日本語変換の確定Enterや長押しでは次の問題へ進めない
+    if(e.isComposing||e.keyCode===229||e.repeat)return;
+    if(e.key==="Enter")idx<A.vtestWords.length-1?advanceVTest(idx):finishVTest();
+  };
   body.appendChild(inp);
   const result=div("vq-result");result.id="vtest-result-"+idx;body.appendChild(result);
   card.appendChild(body);area.appendChild(card);
@@ -2834,23 +2841,69 @@ function renderVTestQ(idx){
 
 function advanceVTest(idx){A.vtestAnswers[idx]=$("vtest-inp-"+idx)?.value.trim()||"";renderVTestQ(idx+1)}
 
+// ── 採点結果と問題の照合 ──
+// AIは問題を飛ばしたり順番を入れ替えたりすることがあるため、
+// 返ってきた順番ではなく「英単語＋問題番号」でどの問題の結果かを特定する。
+function normVocabWord(s){return String(s??"").normalize("NFKC").toLowerCase().replace(/[^a-z0-9]/g,"")}
+function matchVocabResults(results,words,idxs,out){
+  (Array.isArray(results)?results:[]).forEach(r=>{
+    if(!r||typeof r!=="object")return;
+    const key=normVocabWord(r.word);if(!key)return;
+    const cands=idxs.filter(i=>normVocabWord(words[i].w||words[i].word)===key);
+    const byNo=idxs[parseInt(String(r.q).replace(/\D/g,""),10)-1];
+    const i=cands.length===1?cands[0]:cands.includes(byNo)?byNo:undefined;
+    if(i===undefined||out[i])return; // どの問題か特定できない結果は使わない
+    const c=String(r.correct).toLowerCase();
+    if(c!=="true"&&c!=="false")return;
+    out[i]={...r,correct:c==="true"};
+  });
+}
+// AIに頼らず確実に判定できるもの: true=正解 / false=空欄 / null=AIの判定に従う
+function localVocabVerdict(w,ans){
+  const norm=s=>String(s||"").normalize("NFKC").toLowerCase().replace(/[\s〜~～]/g,"");
+  const a=norm(ans);if(!a)return false;
+  if(w._dir==="j2e")return a===norm(w.w||w.word)?true:null;
+  const parts=String(w.m||w.meaning||"").split(/[,、，;；\/／]/);
+  return parts.some(p=>norm(p)===a||norm(p.replace(/[（(\[［].*?[）)\]］]/g,""))===a)?true:null;
+}
+async function gradeVocab(words,answers){
+  const out={};
+  const all=words.map((_,i)=>i);
+  // 初回は全問、2回目以降は結果が得られなかった問題だけを採点し直す
+  for(let round=0;round<3;round++){
+    const rest=all.filter(i=>!out[i]);
+    if(!rest.length)break;
+    try{
+      const d=await callAI(buildVocabScorePrompt(rest.map(i=>words[i]),rest.map(i=>answers[i])),4096);
+      matchVocabResults(d?.results,words,rest,out);
+    }catch(e){if(round===0)throw e;break}
+  }
+  all.forEach(i=>{
+    const v=localVocabVerdict(words[i],answers[i]);
+    if(v===null){if(!out[i])out[i]={ungraded:true};return}
+    if(!out[i]||out[i].correct!==v)out[i]={correct:v,note:v?"模範解答と一致しています。":"未回答です。"};
+  });
+  return out;
+}
+
 async function finishVTest(){
   A.vtestAnswers[A.vtestWords.length-1]=$("vtest-inp-"+(A.vtestWords.length-1))?.value.trim()||"";
   go("s-vscoring");
   try{
-    const d=await callAI(buildVocabScorePrompt(A.vtestWords,Object.values(A.vtestAnswers)),4096);
-    const results=d.results||[];
-    let cor=0;const wrongWords=[];
-    results.forEach((r,i)=>{
-      A.vtestResults[i]=r;
+    const words=A.vtestWords;
+    A.vtestResults=await gradeVocab(words,words.map((_,i)=>A.vtestAnswers[i]||""));
+    let cor=0,graded=0;const wrongWords=[];
+    words.forEach((wraw,i)=>{
+      const r=A.vtestResults[i];
+      if(r.ungraded)return; // 採点できなかった問題は不正解扱いにしない
+      graded++;
       if(r.correct){cor++}else{
-        const wraw=A.vtestWords[i];
         const wn={n:wraw.n||0,word:wraw.w||wraw.word||"",meaning:wraw.m||wraw.meaning||""};
         wrongWords.push(wraw);addWeakWord(wn);
       }
     });
-    renderVResult(cor,A.vtestWords.length,wrongWords);go("s-vresult");
-    setTimeout(()=>launchConfetti(Math.round((cor/A.vtestWords.length)*100)),600);
+    renderVResult(cor,graded,wrongWords);go("s-vresult");
+    setTimeout(()=>launchConfetti(graded?Math.round((cor/graded)*100):0),600);
   }catch(e){go("s-vtest");alert("採点エラー: "+e.message)}
 }
 
@@ -2859,14 +2912,17 @@ function renderVResult(cor,total,wrongWords){
   $("v-sc-num").textContent=`${cor}/${total}`;$("v-sc-pct").textContent=`${pct}%`;
   const col=pct>=80?"var(--ok)":pct>=60?"var(--acc)":"var(--ng)";
   setTimeout(()=>{$("v-sc-fg").style.strokeDashoffset=283*(1-pct/100);$("v-sc-fg").style.stroke=col;$("v-sc-pct").style.color=col},100);
-  $("v-wrong-info").textContent=wrongWords.length>0?`${wrongWords.length}問 誤答 → 苦手リストに追加済み`:"全問正解！";
+  $("v-wrong-info").textContent=wrongWords.length>0?`${wrongWords.length}問 誤答 → 苦手リストに追加済み`:total>0?"全問正解！":"";
+  const ungraded=A.vtestWords.length-total;
+  if(ungraded>0)$("v-wrong-info").textContent+=`（${ungraded}問は採点できなかったため得点に含めていません）`;
   const cards=$("v-result-cards");cards.innerHTML="";
   A.vtestWords.forEach((wraw,i)=>{
     const w={...wraw,word:wraw.w||wraw.word||"",meaning:wraw.m||wraw.meaning||""};
     const r=A.vtestResults[i]||{};const ans=A.vtestAnswers[i]||"（未回答）";
     const card=mk("div","q-result");
     const hd=div("q-result-hd "+(r.correct?"ok-h":"ng-h"),`問 ${i+1}　${w._dir==="e2j"?"英→和":"和→英"}`);
-    const badge=mk("span","vbadge");badge.textContent=r.correct?"✓ 正解":"✗ 不正解";hd.appendChild(badge);card.appendChild(hd);
+    if(r.ungraded)hd.style.background="var(--ink3)";
+    const badge=mk("span","vbadge");badge.textContent=r.ungraded?"― 未採点":r.correct?"✓ 正解":"✗ 不正解";hd.appendChild(badge);card.appendChild(hd);
     const body=div("q-result-body");
     if(w._dir==="e2j"){
       body.appendChild(div("q-txt",`"${w.word}" の意味は？`));
